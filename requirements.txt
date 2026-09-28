@@ -1,3 +1,7 @@
-openai
-Pillow
-aiofiles
+# Pinned 2026-09-27: an unattended `pip install --upgrade` on container start
+# pulled openai 3.16.2, whose vendored httpx_aiohttp needs a newer aiohttp than
+# the image ships. That broke doorman's import for 6 days. Never unpin these.
+openai==2.53.0
+Pillow==12.3.0
+aiofiles==25.1.0
+requests==2.32.3

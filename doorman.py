@@ -213,7 +213,25 @@ class Doorman(hass.Hass):
                 self.log(f"[timing] attempt {loops}: snapshot={snap_elapsed:.3f}s "
                          f"recognize={recog_elapsed:.3f}s top={top_str} "
                          f"(elapsed since detect={time.time() - detection_start:.3f}s)", level="DEBUG")
-                
+
+                # [fseq] per-frame score sequence, logged at INFO so it is captured
+                # without enabling app-wide DEBUG. Purely observational - it does
+                # not affect the unlock decision. Consumed offline to replay
+                # alternative accept rules (rolling mean / top1-top2 margin gate)
+                # against real visits and measure their latency against the
+                # current single-frame >= face_threshold gate.
+                if faces:
+                    _ranked = sorted(faces, key=lambda f: f.get("similarity", 0), reverse=True)
+                    _ranked_str = ",".join(
+                        f"{f.get('subject')}:{f.get('similarity', 0):.4f}" for f in _ranked[:4]
+                    )
+                else:
+                    _ranked_str = "none"
+                self.log(f"[fseq] visit={detection_start:.0f} n={loops} "
+                         f"t={time.time() - detection_start:.3f} "
+                         f"snap={snap_elapsed:.3f} recog={recog_elapsed:.3f} "
+                         f"ranked={_ranked_str}", level="INFO")
+
                 if faces is None:
                     self.log("No face found in this frame.", level="DEBUG")
                 else:

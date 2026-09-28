@@ -27,3 +27,5 @@ accepted_faces/
 *.swo
 .DS_Store
 
+doorman.log*
+*.bak.*
