@@ -10,7 +10,9 @@ doorman:
     - nadia
     - megan
   face_storage:
-    retention_days: 7
+    # 30 days so there is always a few weeks of real frames on disk to replay
+    # new recognition rules against before shipping them.
+    retention_days: 30
     all_faces_directory: all_faces
     accepted_faces_directory: accepted_faces
   detection_sensor:
@@ -39,6 +41,10 @@ doorman:
   compreface:
     host: compreface.mi:8000
     api_key: !secret compreface_api_key
+    # Candidate identities returned per face. The unlock decision only ever uses
+    # rank 1; the rest are recorded in the [fseq] log lines so alternative rules
+    # can be evaluated offline.
+    prediction_count: 100
   match_accuracy:
     box: 0.95
     box_ratio: 0.005

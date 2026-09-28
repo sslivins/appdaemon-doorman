@@ -3,9 +3,17 @@ import json
 import os
 
 class ImageRecognizer:
-    def __init__(self, recognizer_host, api_key):
+    def __init__(self, recognizer_host, api_key, prediction_count=1):
         self.host = recognizer_host
         self.api_key = api_key
+        # How many candidate identities CompreFace returns per detected face.
+        # The API default is 1, which hides the runner-up entirely. Asking for
+        # more costs nothing measurable and is what lets us record the full
+        # ranked distribution per frame (needed to evaluate margin-based and
+        # aggregation-based accept rules offline). NOTE: CompreFace returns the
+        # top-N matching GALLERY IMAGES, not the top-N distinct subjects, so a
+        # caller must collapse to max-similarity-per-subject.
+        self.prediction_count = prediction_count
 
     def json_error(self, message, code):
         return json.dumps({"error": message, "http_code": code})
@@ -20,10 +28,13 @@ class ImageRecognizer:
         headers = {
             "x-api-key": self.api_key
         }
+        params = {
+            "prediction_count": self.prediction_count
+        }
 
         try:
             # Make the REST call and capture the response
-            response = requests.post(url, headers=headers, files=files)
+            response = requests.post(url, headers=headers, files=files, params=params)
             http_code = response.status_code
             http_response = response.json()
 

@@ -83,9 +83,14 @@ class Doorman(hass.Hass):
         self.box_threshold = self.args.get("match_accuracy", {}).get("box", 0.95)
         self.box_size_ratio = self.args.get("match_accuracy", {}).get("box_ratio", 0.005)
         self.face_threshold = self.args.get("match_accuracy", {}).get("face", 0.99)
+        # Number of candidate identities to request per face. >1 does not change
+        # the unlock decision (which uses rank 1 only) but records the runner-up
+        # distribution needed to evaluate future accept rules.
+        self.prediction_count = self.args.get("compreface", {}).get("prediction_count", 10)
 
         self.snapshot_taker = AsyncSnapshotTaker(self.camera_host)
-        self.recognizer = ImageRecognizer(self.compreface_host, self.compreface_api_key)
+        self.recognizer = ImageRecognizer(self.compreface_host, self.compreface_api_key,
+                                          prediction_count=self.prediction_count)
 
         api_key = self._require_arg("open_ai", "openai_key")
 
@@ -155,6 +160,10 @@ class Doorman(hass.Hass):
         accepted_ever = False
         best_sim = 0.0
         best_subject = None
+        # Frames where an allowed resident scored above the threshold but was NOT
+        # the best match for that face. These are exactly the unlocks the top-1
+        # rule prevents, so counting them makes its value visible in the log.
+        top1_blocked = 0
 
         # One concise INFO marker per detection event; the per-frame detail
         # below is DEBUG so a normal visit is only a couple of INFO lines.
@@ -206,7 +215,7 @@ class Doorman(hass.Hass):
                 # (d) live per-attempt timing + best allowed-face score this frame
                 top = None
                 if faces:
-                    allowed = [f for f in faces if f.get("subject") in self.allowed_faces]
+                    allowed = [f["top"] for f in faces if f["top"]["subject"] in self.allowed_faces]
                     if allowed:
                         top = max(allowed, key=lambda f: f.get("similarity", 0))
                 top_str = f"{top['subject']}:{top['similarity']:.4f}" if top else "none"
@@ -216,60 +225,92 @@ class Doorman(hass.Hass):
 
                 # [fseq] per-frame score sequence, logged at INFO so it is captured
                 # without enabling app-wide DEBUG. Purely observational - it does
-                # not affect the unlock decision. Consumed offline to replay
-                # alternative accept rules (rolling mean / top1-top2 margin gate)
-                # against real visits and measure their latency against the
-                # current single-frame >= face_threshold gate.
+                # not affect the unlock decision. Records the FULL ranked candidate
+                # list plus face size, so alternative accept rules (rolling mean,
+                # top1-top2 margin, size-adaptive thresholds) can be replayed
+                # offline against real visits before any of them goes live.
                 if faces:
-                    _ranked = sorted(faces, key=lambda f: f.get("similarity", 0), reverse=True)
-                    _ranked_str = ",".join(
-                        f"{f.get('subject')}:{f.get('similarity', 0):.4f}" for f in _ranked[:4]
-                    )
+                    _parts = []
+                    for _f in faces:
+                        _r = ",".join(
+                            f"{s['subject']}:{s['similarity']:.4f}" for s in _f["ranked"][:4]
+                        )
+                        _parts.append(f"box={_f['box_ratio']*100:.2f}%|det={_f['probability']:.3f}|{_r}")
+                    _ranked_str = " ;; ".join(_parts)
                 else:
                     _ranked_str = "none"
                 self.log(f"[fseq] visit={detection_start:.0f} n={loops} "
                          f"t={time.time() - detection_start:.3f} "
                          f"snap={snap_elapsed:.3f} recog={recog_elapsed:.3f} "
-                         f"ranked={_ranked_str}", level="INFO")
+                         f"faces={len(faces) if faces else 0} {_ranked_str}", level="INFO")
 
-                if faces is None:
+                if not faces:
                     self.log("No face found in this frame.", level="DEBUG")
                 else:
                     accepted_faces = []
                     if self.allowed_faces:
-                    # Check if any of the recognized faces match the allowed faces
+                        # TOP-1 RULE: only the single best-matching identity for a
+                        # face may unlock the door. CompreFace has no "none of the
+                        # above" class, so an unknown person is always assigned to
+                        # their nearest neighbour in the gallery; scanning lower-
+                        # ranked candidates for an allowed name is what let a
+                        # delivery driver score 0.95 as a resident on 2026-09-18.
+                        # Requiring rank 1 means enrolling known non-residents as
+                        # their own subjects actively blocks them.
                         for face in faces:
-                            if face['subject'] in self.allowed_faces:
-                                sim = face['similarity']
-                                if sim > best_sim:
-                                    best_sim = sim
-                                    best_subject = face['subject']
-                                self.log(f"Recognized allowed face: {face['subject']} ({sim:.4f})", level="DEBUG")
+                            best_match = face["top"]
+                            subject = best_match["subject"]
+                            sim = best_match["similarity"]
+
+                            # Save EVERY detected face, resident or not. Stranger
+                            # frames are the raw material for hard-negative
+                            # enrolment, so they are the most valuable ones to keep.
+                            current_time = datetime.now()
+                            image_name = (
+                                f"{current_time.strftime('%Y%m%d_%H%M%S_%f')[:-3]}"
+                                f"_f{loops:04d}_{subject}_{sim:.2f}.jpg"
+                            )
+                            if image_buffer and self.all_faces_directory:
+                                start_time = time.time()
+                                await self.async_save_image_to_file(image_buffer, self.all_faces_directory, image_name)
+                                elapsed_time = time.time() - start_time
+                                profiling_data["async_save_image_to_file"]["total_time"] += elapsed_time
+                                profiling_data["async_save_image_to_file"]["count"] += 1
+
+                            if subject not in self.allowed_faces:
+                                # Count the frames the top-1 rule is actually
+                                # saving us from, so its value is measurable.
+                                for cand in face["ranked"][1:]:
+                                    if (cand["subject"] in self.allowed_faces
+                                            and cand["similarity"] >= self.face_threshold):
+                                        top1_blocked += 1
+                                        self.log(
+                                            f"top-1 rule blocked {cand['subject']} "
+                                            f"({cand['similarity']:.4f}) - frame actually "
+                                            f"best matches {subject} ({sim:.4f}).",
+                                            level="WARNING")
+                                        break
+                                self.log(f"Best match {subject} ({sim:.4f}) is not an allowed face.", level="DEBUG")
+                                continue
+
+                            if sim > best_sim:
+                                best_sim = sim
+                                best_subject = subject
+                            self.log(f"Recognized allowed face: {subject} ({sim:.4f})", level="DEBUG")
+
+                            #face must be above the face threshold to be considered 'accepted'
+                            if sim >= self.face_threshold:
+                                #create list of all accepted faces
+                                accepted_faces.append(subject)
                                 
-                                current_time = datetime.now()
-                                image_name = f"{current_time.strftime('%Y%m%d_%H%M%S')}_{face['subject']}_{sim:.2f}.jpg"
-                                
-                                # Profile async_save_image_to_file
-                                if image_buffer and self.all_faces_directory:
+                                if image_buffer and self.accepted_faces_directory:
                                     start_time = time.time()
-                                    await self.async_save_image_to_file(image_buffer, self.all_faces_directory, image_name)
+                                    await self.async_save_image_to_file(image_buffer, self.accepted_faces_directory, image_name)
                                     elapsed_time = time.time() - start_time
                                     profiling_data["async_save_image_to_file"]["total_time"] += elapsed_time
                                     profiling_data["async_save_image_to_file"]["count"] += 1
-                                    
-                                #face must be above the face threshold to be considered 'accepted'
-                                if sim >= self.face_threshold:
-                                    #create list of all accepted faces
-                                    accepted_faces.append(face["subject"])
-                                    
-                                    if image_buffer and self.accepted_faces_directory:
-                                        start_time = time.time()
-                                        await self.async_save_image_to_file(image_buffer, self.accepted_faces_directory, image_name)
-                                        elapsed_time = time.time() - start_time
-                                        profiling_data["async_save_image_to_file"]["total_time"] += elapsed_time
-                                        profiling_data["async_save_image_to_file"]["count"] += 1
-                                else:
-                                    self.log(f"Face of {face['subject']} ({sim:.4f}) is below the threshold of {self.face_threshold}.", level="DEBUG")
+                            else:
+                                self.log(f"Face of {subject} ({sim:.4f}) is below the threshold of {self.face_threshold}.", level="DEBUG")
 
                     if accepted_faces:
                         accept_elapsed = time.time() - detection_start
@@ -308,9 +349,10 @@ class Doorman(hass.Hass):
         # threshold, log one INFO line (otherwise the "Door opening" line above
         # already summarised the visit).
         if loops > 0 and not accepted_ever:
+            blocked = f" [top-1 rule blocked {top1_blocked} frame(s)]" if top1_blocked else ""
             self.log(f"No allowed face accepted after {loops} frame(s) / "
                      f"{time.time() - detection_start:.1f}s "
-                     f"(best {best_subject or 'none'} {best_sim:.4f}).", level="INFO")
+                     f"(best {best_subject or 'none'} {best_sim:.4f}).{blocked}", level="INFO")
 
         # Detailed per-function profiling (DEBUG only).
         if loops > 0:
@@ -475,21 +517,52 @@ class Doorman(hass.Hass):
         #discard all boxes that are too small relative to the size of the image meaning they are far from the the camera
         ##get area of image
         image_area = image_width * image_height
-        
+
+        # Build a new list rather than removing from the one being iterated -
+        # list.remove() during iteration skips the following element, which
+        # silently let some undersized faces through.
+        kept_boxes = []
         for box in target_subjects:
             ##get area of box
             box_area = (box["box"]["x_max"] - box["box"]["x_min"]) * (box["box"]["y_max"] - box["box"]["y_min"])
-            
-            if (box_area / image_area < self.box_size_ratio):
+            box_ratio = (box_area / image_area) if image_area else 0.0
+
+            if box_ratio < self.box_size_ratio:
                 self.log(f"Discarding - face too small: {box}", level="DEBUG")
-                target_subjects.remove(box)
-            
-        #output a json with the name of all subjects as a json array
+                continue
+            kept_boxes.append((box, box_ratio))
+
+        # One entry per detected FACE, each carrying its ranked candidate
+        # identities. Keeping faces separate (rather than flattening every
+        # candidate into one list) is what makes the top-1 rule meaningful when
+        # more than one person is at the door.
         faces = []
-        for box in target_subjects:
-            for subject in box["subjects"]:
-                faces.append(subject)
-            
+        for box, box_ratio in kept_boxes:
+            # CompreFace returns one row per matching gallery IMAGE, so the same
+            # subject can appear several times. Collapse to the best score per
+            # subject before ranking.
+            best_per_subject = {}
+            for subject in box.get("subjects", []):
+                name = subject.get("subject")
+                sim = subject.get("similarity", 0)
+                if name is None:
+                    continue
+                if sim > best_per_subject.get(name, -1):
+                    best_per_subject[name] = sim
+            ranked = sorted(
+                ({"subject": k, "similarity": v} for k, v in best_per_subject.items()),
+                key=lambda s: s["similarity"],
+                reverse=True,
+            )
+            if not ranked:
+                continue
+            faces.append({
+                "ranked": ranked,
+                "top": ranked[0],
+                "box_ratio": box_ratio,
+                "probability": box["box"]["probability"],
+            })
+
         self.log(f"Faces: {json.dumps(faces)}", level="DEBUG")
         
         return faces
