@@ -392,7 +392,7 @@ class Doorman(hass.Hass):
                         self.log(f"[timing] time to accept: {accept_elapsed:.3f}s "
                                  f"over {loops} attempt(s)", level="DEBUG")
                         # Unlock the door if a recognized face is found
-                        self._unlock_door()
+                        await self._unlock_door()
                         
                         start_time = time.time()
                         await self.set_doorbell_message(accepted_faces)
@@ -554,7 +554,15 @@ class Doorman(hass.Hass):
         # matched_subjects = {}
         # matched_subjects["matches"] = []
         # find faces in the image
-        result = self.recognizer.recognize_image_from_buffer(image_buffer)
+        # recognize_image_from_buffer uses the synchronous requests library, so
+        # calling it directly blocks AppDaemon's whole event loop for the
+        # duration of the HTTP round trip (~0.2s per frame). That starves every
+        # other app, and - because the unlock is dispatched through the same
+        # loop - it delayed the unlock command itself by around 0.9s while this
+        # loop kept fetching and scoring frames. Run it in a thread instead.
+        result = await asyncio.get_running_loop().run_in_executor(
+            None, self.recognizer.recognize_image_from_buffer, image_buffer
+        )
             
         self.log(f"Recognition Result: {result}", level="DEBUG")
         
@@ -660,11 +668,22 @@ class Doorman(hass.Hass):
         
         return faces
     
-    def _unlock_door(self):
+    async def _unlock_door(self):
         # Implement the logic to unlock the door
         self._unlock_requested_at = time.time()
         self.log("Unlocking the door.", level="DEBUG")
-        self.call_service("lock/unlock", entity_id=self.lock_entity)
+        # Awaited so the service call's own duration is measurable. The command
+        # still leaves immediately; awaiting only observes when Home Assistant
+        # and the unifi_access integration finish handling it, which separates
+        # the outbound call to the Access controller from the websocket state
+        # report coming back afterwards.
+        try:
+            await self.call_service("lock/unlock", entity_id=self.lock_entity)
+        except Exception as e:
+            self.log(f"unlock service call failed: {e}", level="ERROR")
+            raise
+        self.log(f"[timing] unlock service call returned after "
+                 f"{time.time() - self._unlock_requested_at:.3f}s", level="INFO")
         
     async def _wait_for_door_to_relock(self, timeout=5):
         # Wait for the door to be relocked
