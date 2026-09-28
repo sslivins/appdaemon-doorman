@@ -243,9 +243,17 @@ class Doorman(hass.Hass):
                     _d = getattr(self, "last_detect", None) or {}
                     if _d.get("drop_small"):
                         _small = _d.get("best_small")
+                        _ssub = _d.get("best_small_subject")
+                        _ssim = _d.get("best_small_sim")
+                        _swould = (
+                            f"|would={_ssub}:{_ssim:.4f}"
+                            if _ssub is not None and _ssim is not None
+                            else ""
+                        )
                         _ranked_str = (
                             f"none reason=too_small dropped={_d['drop_small']} "
                             f"largest={_small * 100:.2f}%|gate={self.box_size_ratio * 100:.2f}%"
+                            f"{_swould}"
                         )
                     elif _d.get("drop_prob"):
                         _ranked_str = f"none reason=low_det dropped={_d['drop_prob']}"
@@ -260,6 +268,25 @@ class Doorman(hass.Hass):
 
                 if not faces:
                     self.log("No face found in this frame.", level="DEBUG")
+                    # A face the size gate rejected is still evidence: it is the
+                    # only way to see what the camera had to work with at the
+                    # distance the gate is tuned against. Save it under a
+                    # "small" marker so it is easy to separate from frames that
+                    # actually reached the decision.
+                    _ds = getattr(self, "last_detect", None) or {}
+                    if _ds.get("drop_small") and image_buffer and self.all_faces_directory:
+                        _sr = _ds.get("best_small") or 0.0
+                        _ssub = _ds.get("best_small_subject") or "unknown"
+                        _ssim = _ds.get("best_small_sim")
+                        _ssim_s = f"{_ssim:.2f}" if _ssim is not None else "na"
+                        _now = datetime.now()
+                        _sname = (
+                            f"{_now.strftime('%Y%m%d_%H%M%S_%f')[:-3]}"
+                            f"_f{loops:04d}_small{_sr * 100:.2f}_{_ssub}_{_ssim_s}.jpg"
+                        )
+                        await self.async_save_image_to_file(
+                            image_buffer, self.all_faces_directory, _sname
+                        )
                 else:
                     accepted_faces = []
                     if self.allowed_faces:
@@ -555,9 +582,18 @@ class Doorman(hass.Hass):
                 self.last_detect["drop_small"] += 1
                 # Keep the largest rejected face: it says how far the gate is
                 # from admitting the frame, which is what tells us whether
-                # lowering box_ratio would actually buy anything.
+                # lowering box_ratio would actually buy anything. Record its
+                # best score too - a rejected face that would have scored well
+                # is latency the gate is costing us, whereas one that scores
+                # poorly is the gate doing its job.
                 if box_ratio > (self.last_detect["best_small"] or -1):
                     self.last_detect["best_small"] = box_ratio
+                    _cand = max(
+                        box.get("subjects", []) or [{}],
+                        key=lambda s: s.get("similarity", 0),
+                    )
+                    self.last_detect["best_small_subject"] = _cand.get("subject")
+                    self.last_detect["best_small_sim"] = _cand.get("similarity")
                 continue
             kept_boxes.append((box, box_ratio))
 
