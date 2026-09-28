@@ -238,7 +238,21 @@ class Doorman(hass.Hass):
                         _parts.append(f"box={_f['box_ratio']*100:.2f}%|det={_f['probability']:.3f}|{_r}")
                     _ranked_str = " ;; ".join(_parts)
                 else:
-                    _ranked_str = "none"
+                    # Distinguish "no face in frame" from "face present but
+                    # rejected by a gate" - they need different fixes.
+                    _d = getattr(self, "last_detect", None) or {}
+                    if _d.get("drop_small"):
+                        _small = _d.get("best_small")
+                        _ranked_str = (
+                            f"none reason=too_small dropped={_d['drop_small']} "
+                            f"largest={_small * 100:.2f}%|gate={self.box_size_ratio * 100:.2f}%"
+                        )
+                    elif _d.get("drop_prob"):
+                        _ranked_str = f"none reason=low_det dropped={_d['drop_prob']}"
+                    elif _d.get("raw"):
+                        _ranked_str = "none reason=no_candidates"
+                    else:
+                        _ranked_str = "none reason=no_detection"
                 self.log(f"[fseq] visit={detection_start:.0f} n={loops} "
                          f"t={time.time() - detection_start:.3f} "
                          f"snap={snap_elapsed:.3f} recog={recog_elapsed:.3f} "
@@ -476,6 +490,12 @@ class Doorman(hass.Hass):
 
     async def async_get_faces(self, image_buffer, image_width, image_height):
         
+        # Why a frame yielded no usable face is the single most useful thing to
+        # know about it: "the detector saw nothing" and "the detector saw a face
+        # but the size gate rejected it" call for opposite fixes. Record that
+        # here so the [fseq] line can report it without enabling DEBUG.
+        self.last_detect = {"raw": 0, "drop_prob": 0, "drop_small": 0, "best_small": None}
+
         # matched_subjects = {}
         # matched_subjects["matches"] = []
         # find faces in the image
@@ -509,8 +529,11 @@ class Doorman(hass.Hass):
         #only keep boxes that have a high accuracy
         for box in recognizer_response["http_response"]["result"]:
             self.log(f"Box: {box}", level="DEBUG")
+            self.last_detect["raw"] += 1
             if box["box"]["probability"] >= self.box_threshold:
                 target_subjects.append(box)
+            else:
+                self.last_detect["drop_prob"] += 1
             
         self.log(f"Target Subjects: {target_subjects}", level="DEBUG")
             
@@ -529,6 +552,12 @@ class Doorman(hass.Hass):
 
             if box_ratio < self.box_size_ratio:
                 self.log(f"Discarding - face too small: {box}", level="DEBUG")
+                self.last_detect["drop_small"] += 1
+                # Keep the largest rejected face: it says how far the gate is
+                # from admitting the frame, which is what tells us whether
+                # lowering box_ratio would actually buy anything.
+                if box_ratio > (self.last_detect["best_small"] or -1):
+                    self.last_detect["best_small"] = box_ratio
                 continue
             kept_boxes.append((box, box_ratio))
 
