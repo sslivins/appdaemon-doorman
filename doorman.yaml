@@ -47,7 +47,13 @@ doorman:
     prediction_count: 100
   match_accuracy:
     box: 0.95
-    box_ratio: 0.005
+    # Minimum face area as a fraction of the frame. Lowered 0.005 -> 0.0025 on
+    # 2026-09-27: measured walk-ups showed similarity degrades smoothly with
+    # face size (0.27% -> 0.977, 0.42% -> 0.994, 0.66% -> 0.996), so the 0.99
+    # threshold already rejects faces that are too far to identify, and does it
+    # by measuring identifiability rather than using pixel count as a proxy.
+    # The old gate blocked frames scoring 0.9936, costing ~0.35s on every visit.
+    box_ratio: 0.0025
     face: 0.99
   open_ai:
     openai_key: !secret openai_key
