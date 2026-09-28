@@ -9,6 +9,7 @@ import time
 import aiofiles
 import asyncio
 import aiohttp
+import hashlib
 
 #this app will put the office into 'theatre mode' when the tv is turned on
 
@@ -87,6 +88,10 @@ class Doorman(hass.Hass):
         # the unlock decision (which uses rank 1 only) but records the runner-up
         # distribution needed to evaluate future accept rules.
         self.prediction_count = self.args.get("compreface", {}).get("prediction_count", 10)
+        # How long to wait before re-fetching after the camera returned a frame
+        # that was already scored. Short, because the only cost of polling is a
+        # ~0.04s HTTP fetch and the goal is to see each new frame promptly.
+        self.dup_poll_interval = self.args.get("camera", {}).get("dup_poll_interval", 0.08)
 
         self.snapshot_taker = AsyncSnapshotTaker(self.camera_host)
         self.recognizer = ImageRecognizer(self.compreface_host, self.compreface_api_key,
@@ -157,6 +162,9 @@ class Doorman(hass.Hass):
         loops = 0
 
         detection_start = time.time()
+        # Kept on the instance so the unlock callback can report the full
+        # sensor-to-strike time, not just the part inside this loop.
+        self._detection_start = detection_start
         accepted_ever = False
         best_sim = 0.0
         best_subject = None
@@ -164,6 +172,9 @@ class Doorman(hass.Hass):
         # the best match for that face. These are exactly the unlocks the top-1
         # rule prevents, so counting them makes its value visible in the log.
         top1_blocked = 0
+        # Duplicate-frame suppression state (see the skip below).
+        last_frame_hash = None
+        dup_frames = 0
 
         # One concise INFO marker per detection event; the per-frame detail
         # below is DEBUG so a normal visit is only a couple of INFO lines.
@@ -180,8 +191,9 @@ class Doorman(hass.Hass):
             last_changed = await self.get_state(latency_entity, attribute="last_changed")
             if last_changed:
                 sensor_ts = datetime.fromisoformat(last_changed).timestamp()
+                self._sensor_ts = sensor_ts
                 self.log(f"[timing] detection latency (sensor flip -> doorman start): "
-                         f"{detection_start - sensor_ts:.3f}s", level="DEBUG")
+                         f"{detection_start - sensor_ts:.3f}s", level="INFO")
         except Exception as e:
             self.log(f"could not compute detection latency: {e}", level="DEBUG")
 
@@ -190,8 +202,7 @@ class Doorman(hass.Hass):
             if await self.get_state(self.door_sensor_entity) == self.door_closed_state:
                 overall_start_time = time.time()
                 
-                loops += 1
-                self.log(f"attempt {loops}: taking snapshot from camera.", level="DEBUG")
+                self.log("taking snapshot from camera.", level="DEBUG")
 
                 # Profile async_get_snapshot
                 start_time = time.time()
@@ -203,6 +214,22 @@ class Doorman(hass.Hass):
 
                 if image_buffer is None:
                     self.log("Failed to take snapshot.", level="ERROR")
+
+                # The camera serves /snap.jpeg with Cache-Control: max-age=1 and
+                # regenerates it roughly twice a second, while this loop polls
+                # about three times a second. Around 40% of fetches therefore
+                # return a frame that was already scored. Recognising it again
+                # costs ~0.2s and cannot produce new information, so skip it and
+                # go straight back for a fresher frame.
+                frame_hash = hashlib.md5(image_buffer).digest() if image_buffer else None
+                if frame_hash is not None and frame_hash == last_frame_hash:
+                    dup_frames += 1
+                    await asyncio.sleep(self.dup_poll_interval)
+                    continue
+                last_frame_hash = frame_hash
+                # Count only frames that are actually scored, so "N frame(s)" in
+                # the summary stays comparable with historical visits.
+                loops += 1
 
                 # Profile async_get_faces
                 start_time = time.time()
@@ -358,7 +385,8 @@ class Doorman(hass.Hass):
                         if not accepted_ever:
                             # The single INFO summary line for a successful visit.
                             self.log(f"Door opening for {accepted_faces} "
-                                     f"(best {best_sim:.4f}, {loops} frame(s), {accept_elapsed:.2f}s).",
+                                     f"(best {best_sim:.4f}, {loops} frame(s), {accept_elapsed:.2f}s"
+                                     f"{f', {dup_frames} dup skipped' if dup_frames else ''}).",
                                      level="INFO")
                         accepted_ever = True
                         self.log(f"[timing] time to accept: {accept_elapsed:.3f}s "
@@ -654,8 +682,18 @@ class Doorman(hass.Hass):
         # (c) strike actuation lag: unlock command -> HA reports physically unlocked
         requested_at = getattr(self, "_unlock_requested_at", None)
         if requested_at is not None:
-            self.log(f"[timing] strike actuation lag (unlock command -> unlocked): "
-                     f"{time.time() - requested_at:.3f}s", level="DEBUG")
+            now = time.time()
+            # This is an upper bound on the electrical actuation: it includes the
+            # UniFi Access controller round trip and the websocket state report
+            # coming back, not just the relay energising.
+            parts = [f"strike actuation lag (unlock command -> unlocked): {now - requested_at:.3f}s"]
+            ds = getattr(self, "_detection_start", None)
+            if ds is not None:
+                parts.append(f"recognition->unlocked: {now - ds:.3f}s")
+            st = getattr(self, "_sensor_ts", None)
+            if st is not None:
+                parts.append(f"TOTAL sensor->unlocked: {now - st:.3f}s")
+            self.log("[timing] " + " | ".join(parts), level="INFO")
             self._unlock_requested_at = None
 
         self.electric_strike_event.clear()
