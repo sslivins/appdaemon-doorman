@@ -694,18 +694,28 @@ class Doorman(hass.Hass):
         except asyncio.TimeoutError:
             return False
         
-    def _door_unlocked_event(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
+    async def _door_unlocked_event(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
         # Log the event
         self.log("Front door unlocked.")
 
-        # (c) strike actuation lag: unlock command -> HA reports physically unlocked
+        # (c) strike actuation lag: unlock command -> lock reports unlocked.
+        # Home Assistant's own last_changed is used rather than the time this
+        # callback runs. AppDaemon dispatches callbacks through its event loop
+        # and has been observed firing this one ~0.84s after the state actually
+        # changed, which made a 0.088s actuation look like 0.929s.
         requested_at = getattr(self, "_unlock_requested_at", None)
         if requested_at is not None:
-            now = time.time()
-            # This is an upper bound on the electrical actuation: it includes the
-            # UniFi Access controller round trip and the websocket state report
-            # coming back, not just the relay energising.
-            parts = [f"strike actuation lag (unlock command -> unlocked): {now - requested_at:.3f}s"]
+            changed_at = None
+            try:
+                lc = await self.get_state(self.lock_entity, attribute="last_changed")
+                if lc:
+                    changed_at = datetime.fromisoformat(lc).timestamp()
+            except Exception as e:
+                self.log(f"could not read lock last_changed: {e}", level="DEBUG")
+            now = changed_at if changed_at is not None else time.time()
+            src = "ha" if changed_at is not None else "callback"
+            parts = [f"strike actuation lag (unlock command -> unlocked, {src}): "
+                     f"{now - requested_at:.3f}s"]
             ds = getattr(self, "_detection_start", None)
             if ds is not None:
                 parts.append(f"recognition->unlocked: {now - ds:.3f}s")
