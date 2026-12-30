@@ -4,7 +4,9 @@ import os
 import json
 from recognize import ImageRecognizer
 from snapshot import AsyncSnapshotTaker
-from datetime import datetime, timezone
+import logging
+from logging.handlers import RotatingFileHandler
+from datetime import datetime
 import time
 import aiofiles
 import asyncio
@@ -12,91 +14,61 @@ import aiohttp
 
 #this app will put the office into 'theatre mode' when the tv is turned on
 
-DEFAULT_MESSAGE = "Welcome Home!"
+DEFAULT_MESSAGE = "Welcome Home!" 
 
 class Doorman(hass.Hass):
-
-    def _require_arg(self, *keys):
-        """Fetch a (possibly nested) required value from self.args.
-
-        Required configuration must be present in doorman.yaml; if it is missing
-        or empty we raise so the app fails loudly at startup instead of silently
-        falling back to a bogus default that hides the misconfiguration.
-        """
-        value = self.args
-        for key in keys:
-            if not isinstance(value, dict):
-                value = None
-                break
-            value = value.get(key)
-        if value in (None, "", [], {}):
-            raise ValueError(
-                f"Doorman config error: required parameter '{'.'.join(keys)}' "
-                "is missing or empty in doorman.yaml"
-            )
-        return value
-
+  
     def initialize(self):
 
-        # Logging (file, level, rotation) is configured natively in
-        # appdaemon.yaml under `logs: doorman_log` and referenced by this app
-        # via `log: doorman_log` in apps.yaml. Everything here uses self.log().
+        self.setup_logging("DEBUG", False, 100*1024, 3)
 
         # Initialize class variables for YAML parameters
-        self.allowed_faces = self._require_arg("allowed_faces")
-        # `entity` may be a single entity id or a list of entity ids. When a
-        # list is given, doorman wakes on whichever fires first and keeps
-        # recognizing while ANY of them reports the detected state (motion OR
-        # person). detection_entity stays as the first one for any singular
-        # references / fallbacks.
-        _detection_entity = self._require_arg("detection_sensor", "entity")
-        if isinstance(_detection_entity, (list, tuple)):
-            self.detection_entities = list(_detection_entity)
-        else:
-            self.detection_entities = [_detection_entity]
-        self.detection_entity = self.detection_entities[0]
+        self.allowed_faces = self.args.get("allowed_faces", [])
+
+        # Handle away_mode argument
+        away_mode_arg = self.args.get("away_mode", {})
+        self.away_mode_entity = away_mode_arg.get("entity", "input_boolean.away_mode")
+
+        self.detection_entity = self.args.get("detection_sensor", {}).get("entity", None)
         self.detected_state = self.args.get("detection_sensor", {}).get("detected_state", "on")
         self.not_detected_state = self.args.get("detection_sensor", {}).get("not_detected_state", "off")
-
-        # Door open/closed sensor (face recognition only runs while the door is closed)
-        self.door_sensor_entity = self._require_arg("door_sensor", "entity")
-        self.door_closed_state = self.args.get("door_sensor", {}).get("closed_state", "off")
-        # How often to re-check the door sensor while the door is not yet closed
-        # (person present but door open). Tuning param -> safe default.
-        self.door_poll_interval = self.args.get("door_sensor", {}).get("poll_interval", 0.2)
-
-        # Electric strike lock that gets unlocked on an accepted face
-        self.lock_entity = self._require_arg("lock", "entity")
-
-        # Handle face_storage arguments 
+        
+        #door state sensor
+        doorstate_sensor_arg = self.args.get("doorstate_sensor", {})
+        self.doorstate_entity = doorstate_sensor_arg.get("entity", None)
+        self.door_closed_state = doorstate_sensor_arg.get("closed_state", "off")
+        self.door_open_state = doorstate_sensor_arg.get("open_state", "on")
+        
+        # Handle face_storage arguments
         face_storage = self.args.get("face_storage", {})
         self.retention_days = face_storage.get("retention_days", 7)
         self.all_faces_directory = face_storage.get("all_faces_directory", None)
         self.accepted_faces_directory = face_storage.get("accepted_faces_directory", None)
 
-        self.camera_host = self._require_arg("camera", "host")
-        self.nvr_host = self._require_arg("g4_doorbell_pro", "nvr_host")
-        self.nvr_api_key = self._require_arg("g4_doorbell_pro", "nvr_api_key")
-        self.g4_camera_id = self._require_arg("g4_doorbell_pro", "camera_id")
-        self.compreface_host = self._require_arg("compreface", "host")
-        self.compreface_api_key = self._require_arg("compreface", "api_key")
+        self.camera_host = self.args.get("camera", {}).get("host", None)
+        self.nvr_host = self.args.get("g4_doorbell_pro", {}).get("nvr_host", None)
+        self.nvr_api_key = self.args.get("g4_doorbell_pro", {}).get("nvr_api_key", None)
+        self.g4_camera_id = self.args.get("g4_doorbell_pro", {}).get("camera_id", None)
+        self.compreface_host = self.args.get("compreface", {}).get("host", None)
+        self.compreface_api_key = self.args.get("compreface", {}).get("api_key", None)
         self.box_threshold = self.args.get("match_accuracy", {}).get("box", 0.95)
         self.box_size_ratio = self.args.get("match_accuracy", {}).get("box_ratio", 0.005)
         self.face_threshold = self.args.get("match_accuracy", {}).get("face", 0.99)
 
+        self.lock_entity = self.args.get("lock", {}).get("entity", None)
+
         self.snapshot_taker = AsyncSnapshotTaker(self.camera_host)
         self.recognizer = ImageRecognizer(self.compreface_host, self.compreface_api_key)
 
-        api_key = self._require_arg("open_ai", "openai_key")
+        self.open_ai_api_key = self.args.get("open_ai", {}).get("openai_key", None)
 
         # Initialize OpenAI client
-        self.open_ai_client = AsyncOpenAI(api_key=api_key)
+        if self.open_ai_api_key:
+            self.open_ai_client = AsyncOpenAI(api_key=self.open_ai_api_key)
         
         self.electric_strike_event = asyncio.Event()
-        self._recognition_active = False
     
-        for _ent in self.detection_entities:
-            self.listen_state(self.detected_person, _ent, new=self.detected_state)
+        self.listen_state(self.detected_person, self.detection_entity, new=self.detected_state)
         
         #listen for when the door transitions from unlocked to locked
         self.listen_state(self._door_locked_event, self.lock_entity, new="locked")
@@ -108,36 +80,51 @@ class Doorman(hass.Hass):
 
         if self.accepted_faces_directory:
             self.run_daily(self.cleanup_old_images, "00:00:00", image_path=self.accepted_faces_directory, days_to_keep=self.retention_days)
-            
+
         self.log(f"{self.__class__.__name__} initialized successfully.")
 
+    def setup_logging(self, log_level="INFO", log_to_stdout=True, max_bytes=1024*1024, backup_count=3):
+        numeric_level = getattr(logging, log_level.upper(), None)
+        if not isinstance(numeric_level, int):
+            raise ValueError(f'Invalid log level: {log_level}')
+        
+        # Create a dedicated logger for this app
+        self.logger = logging.getLogger(self.__class__.__name__)
+        self.logger.setLevel(numeric_level)
+
+        # Remove any existing handlers to avoid duplicates
+        if self.logger.hasHandlers():
+            self.logger.handlers.clear()
+
+        # Log file is relative to the script directory
+        script_dir = os.path.dirname(os.path.realpath(__file__))
+        logfile = os.path.join(script_dir, f"{os.path.splitext(os.path.basename(__file__))[0]}.log")
+
+        formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+        formatter.converter = time.localtime  
+
+        file_handler = RotatingFileHandler(logfile, maxBytes=max_bytes, backupCount=backup_count)
+        file_handler.setFormatter(formatter)
+        self.logger.addHandler(file_handler)
+
+        if log_to_stdout:
+            stream_handler = logging.StreamHandler()
+            stream_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+            self.logger.addHandler(stream_handler)
+
+        # Redirect self.log to use the dedicated logger
+        self.log = lambda message, level="INFO": getattr(self.logger, level.lower())(message)        
+
     def detected_person(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
-        # Schedule the async function using self.create_task()
+        
+        #only run when not in away mode
+        if self.get_state(self.away_mode_entity) == "on":
+            self.log("Away mode is on, skipping person detection.")
+            return
+
         self.create_task(self.async_detected_person(entity, attribute, old, new, kwargs))
 
-    async def _any_detected(self):
-        # True while ANY configured detection sensor reports the detected state
-        # (supports motion OR person triggering simultaneously).
-        for ent in self.detection_entities:
-            if await self.get_state(ent) == self.detected_state:
-                return True
-        return False
-
     async def async_detected_person(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
-        # Guard against concurrent recognition loops. When listening to multiple
-        # sensors (motion OR person), both can flip at nearly the same instant
-        # and spawn two overlapping loops; only allow one at a time.
-        if getattr(self, "_recognition_active", False):
-            self.log(f"recognition already active; ignoring extra trigger from {entity}.",
-                     level="DEBUG")
-            return
-        self._recognition_active = True
-        try:
-            await self._run_recognition(entity, attribute, old, new, kwargs)
-        finally:
-            self._recognition_active = False
-
-    async def _run_recognition(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
         # Log the detection event
         
         # Initialize profiling data
@@ -150,45 +137,26 @@ class Doorman(hass.Hass):
         }
 
         loops = 0
-
-        detection_start = time.time()
-        accepted_ever = False
-        best_sim = 0.0
-        best_subject = None
-
-        # One concise INFO marker per detection event; the per-frame detail
-        # below is DEBUG so a normal visit is only a couple of INFO lines.
-        # Include which sensor fired (useful when listening to motion OR person).
-        trigger_name = (entity.split(".")[-1].replace("front_door_camera_", "")
-                        if entity else "manual")
-        self.log(f"Person detected ({trigger_name}) - starting face recognition.",
-                 level="INFO")
-
-        # (a) detection-sensor latency (DEBUG instrumentation): how long ago the
-        #     triggering sensor actually flipped vs. when this handler started.
-        try:
-            latency_entity = entity or self.detection_entity
-            last_changed = await self.get_state(latency_entity, attribute="last_changed")
-            if last_changed:
-                sensor_ts = datetime.fromisoformat(last_changed).timestamp()
-                self.log(f"[timing] detection latency (sensor flip -> doorman start): "
-                         f"{detection_start - sensor_ts:.3f}s", level="DEBUG")
-        except Exception as e:
-            self.log(f"could not compute detection latency: {e}", level="DEBUG")
-
-        while await self._any_detected():
+        
+        #while a person is detected and the door is closed
+        while await self.get_state(self.detection_entity) == self.detected_state:
             #front door should be closed
-            if await self.get_state(self.door_sensor_entity) == self.door_closed_state:
+            
+            #log current door state
+            current_door_state = await self.get_state(self.doorstate_entity)
+            self.log(f"Current door state: {current_door_state}", level="DEBUG")
+            
+            if self.doorstate_entity is None or current_door_state == self.door_closed_state:
+                
                 overall_start_time = time.time()
                 
                 loops += 1
-                self.log(f"attempt {loops}: taking snapshot from camera.", level="DEBUG")
+                self.log("Person detected, starting face recognition process.", level="INFO")
 
                 # Profile async_get_snapshot
                 start_time = time.time()
                 image_buffer, image_width, image_height = await self.async_get_snapshot()
                 elapsed_time = time.time() - start_time
-                snap_elapsed = elapsed_time
                 profiling_data["async_get_snapshot"]["total_time"] += elapsed_time
                 profiling_data["async_get_snapshot"]["count"] += 1
 
@@ -199,37 +167,21 @@ class Doorman(hass.Hass):
                 start_time = time.time()
                 faces = await self.async_get_faces(image_buffer, image_width, image_height)
                 elapsed_time = time.time() - start_time
-                recog_elapsed = elapsed_time
                 profiling_data["async_get_faces"]["total_time"] += elapsed_time
                 profiling_data["async_get_faces"]["count"] += 1
-
-                # (d) live per-attempt timing + best allowed-face score this frame
-                top = None
-                if faces:
-                    allowed = [f for f in faces if f.get("subject") in self.allowed_faces]
-                    if allowed:
-                        top = max(allowed, key=lambda f: f.get("similarity", 0))
-                top_str = f"{top['subject']}:{top['similarity']:.4f}" if top else "none"
-                self.log(f"[timing] attempt {loops}: snapshot={snap_elapsed:.3f}s "
-                         f"recognize={recog_elapsed:.3f}s top={top_str} "
-                         f"(elapsed since detect={time.time() - detection_start:.3f}s)", level="DEBUG")
                 
                 if faces is None:
-                    self.log("No face found in this frame.", level="DEBUG")
+                    self.log("Unable to find any faces in the image.", level="WARNING")
                 else:
                     accepted_faces = []
                     if self.allowed_faces:
                     # Check if any of the recognized faces match the allowed faces
                         for face in faces:
                             if face['subject'] in self.allowed_faces:
-                                sim = face['similarity']
-                                if sim > best_sim:
-                                    best_sim = sim
-                                    best_subject = face['subject']
-                                self.log(f"Recognized allowed face: {face['subject']} ({sim:.4f})", level="DEBUG")
+                                self.log(f"Recognized allowed face: {face['subject']}", level="DEBUG")
                                 
                                 current_time = datetime.now()
-                                image_name = f"{current_time.strftime('%Y%m%d_%H%M%S')}_{face['subject']}_{sim:.2f}.jpg"
+                                image_name = f"{current_time.strftime('%Y%m%d_%H%M%S')}_{face['subject']}_{face['similarity']:.2f}.jpg"
                                 
                                 # Profile async_save_image_to_file
                                 if image_buffer and self.all_faces_directory:
@@ -240,7 +192,7 @@ class Doorman(hass.Hass):
                                     profiling_data["async_save_image_to_file"]["count"] += 1
                                     
                                 #face must be above the face threshold to be considered 'accepted'
-                                if sim >= self.face_threshold:
+                                if face["similarity"] >= self.face_threshold:
                                     #create list of all accepted faces
                                     accepted_faces.append(face["subject"])
                                     
@@ -251,18 +203,10 @@ class Doorman(hass.Hass):
                                         profiling_data["async_save_image_to_file"]["total_time"] += elapsed_time
                                         profiling_data["async_save_image_to_file"]["count"] += 1
                                 else:
-                                    self.log(f"Face of {face['subject']} ({sim:.4f}) is below the threshold of {self.face_threshold}.", level="DEBUG")
+                                    self.log(f"Face of {face['subject']} with similarity of {face['similarity']} is below the threshold of {self.face_threshold}.", level="INFO")
 
                     if accepted_faces:
-                        accept_elapsed = time.time() - detection_start
-                        if not accepted_ever:
-                            # The single INFO summary line for a successful visit.
-                            self.log(f"Door opening for {accepted_faces} "
-                                     f"(best {best_sim:.4f}, {loops} frame(s), {accept_elapsed:.2f}s).",
-                                     level="INFO")
-                        accepted_ever = True
-                        self.log(f"[timing] time to accept: {accept_elapsed:.3f}s "
-                                 f"over {loops} attempt(s)", level="DEBUG")
+                        self.log(f"Accepted faces: {accepted_faces}", level="INFO")
                         # Unlock the door if a recognized face is found
                         self._unlock_door()
                         
@@ -275,7 +219,7 @@ class Doorman(hass.Hass):
                         got_event = await self._wait_for_door_to_relock(timeout=5)
                         
                         if got_event:
-                            self.log("Door relocked.", level="DEBUG")
+                            self.log("Door relocked.", level="INFO")
                         else:
                             self.log("Door did not relock within the timeout period.", level="WARNING")
                 
@@ -283,40 +227,32 @@ class Doorman(hass.Hass):
                 profiling_data["overall_duration"]["total_time"] += overall_duration
                 profiling_data["overall_duration"]["count"] += 1
                 
-            else:
-                await self.sleep(self.door_poll_interval)
+            # else:
+            #     await self.sleep(1) 
 
-        # Per-visit summary: if the person was present but never cleared the
-        # threshold, log one INFO line (otherwise the "Door opening" line above
-        # already summarised the visit).
-        if loops > 0 and not accepted_ever:
-            self.log(f"No allowed face accepted after {loops} frame(s) / "
-                     f"{time.time() - detection_start:.1f}s "
-                     f"(best {best_subject or 'none'} {best_sim:.4f}).", level="INFO")
-
-        # Detailed per-function profiling (DEBUG only).
+        # Log profiling summary
         if loops > 0:
-            self.log("Profiling Summary:", level="DEBUG")
+            self.log("Profiling Summary:", level="INFO")
             for func, data in profiling_data.items():
                 total_time = data["total_time"]
                 count = data["count"]
                 average_time = total_time / count if count > 0 else 0
-                self.log(f"{func}: {total_time:.3f} seconds total, {count} calls, {average_time:.3f} seconds per call", level="DEBUG")
+                self.log(f"{func}: {total_time:.3f} seconds total, {count} calls, {average_time:.3f} seconds per call", level="INFO")
                 
     async def async_get_snapshot(self):
             # Log the snapshot event
-            self.log("Taking snapshot from camera.", level="DEBUG")
+            self.log("Taking snapshot from camera.")
             
             # Take a snapshot using the camera
             snapshot_image, result = await self.snapshot_taker.take_snapshot_to_buffer()
             
             if not snapshot_image:
-                self.log("Failed to take snapshot.", level="WARNING")
+                self.log("Failed to take snapshot.")
                 return None
             
             snapshot_response = json.loads(result)
             if snapshot_response["http_code"] != 200:
-                self.log(f"Error taking snapshot: {snapshot_response['http_response']}", level="ERROR")
+                self.log("Error taking snapshot: ", snapshot_response["http_response"])
                 return None
             
             # Get the resolution of the snapshot
@@ -395,7 +331,7 @@ class Doorman(hass.Hass):
 
         # Ensure the directory exists
         if not os.path.exists(image_path):
-            self.log(f"Directory {image_path} does not exist. Skipping cleanup.", level="WARNING")
+            self.logger.warning(f"Directory {image_path} does not exist. Skipping cleanup.")
             return
 
         # Iterate through files in the directory
@@ -410,7 +346,7 @@ class Doorman(hass.Hass):
                 if file_mod_time < cutoff_time:
                     try:
                         os.remove(file_path)
-                        self.log(f"Removed old image: {file_path}", level="DEBUG")
+                        self.log(f"Removed old image: {file_path}", level="INFO")
                     except Exception as e:
                         self.log(f"Error removing file {file_path}: {e}", level="ERROR")
 
@@ -428,31 +364,24 @@ class Doorman(hass.Hass):
         try:
             recognizer_response = json.loads(result)
             if recognizer_response["http_code"] != 200:
-                resp = recognizer_response["http_response"]
-                # code 28 == "No face is found in the given image": a normal,
-                # expected outcome for many frames, so keep it at DEBUG. Any
-                # other non-200 is a real problem -> WARNING.
-                if isinstance(resp, dict) and resp.get("code") == 28:
-                    self.log(f"recognizer: {resp.get('message', resp)}", level="DEBUG")
-                else:
-                    self.log(f"problem recognizing image: {resp}", level="WARNING")
+                self.logger.warning("problem recognizing image: %s", recognizer_response["http_response"])
                 return None
         except json.JSONDecodeError as e:
-            self.log(f"Error decoding recognition response: {e}", level="ERROR")
+            self.logger.error("Error decoding recognition response: ", e)
             return None
         except KeyError as e:
-            self.log(f"Error parsing recognition response: {e}", level="ERROR")
+            self.logger.error("Error parsing recognition response: %s", e)
             return None
         
         target_subjects = []
         
         #only keep boxes that have a high accuracy
         for box in recognizer_response["http_response"]["result"]:
-            self.log(f"Box: {box}", level="DEBUG")
+            self.logger.debug("Box: %s", box)
             if box["box"]["probability"] >= self.box_threshold:
                 target_subjects.append(box)
             
-        self.log(f"Target Subjects: {target_subjects}", level="DEBUG")
+        self.logger.debug("Target Subjects: %s", target_subjects)
             
         #discard all boxes that are too small relative to the size of the image meaning they are far from the the camera
         ##get area of image
@@ -463,7 +392,7 @@ class Doorman(hass.Hass):
             box_area = (box["box"]["x_max"] - box["box"]["x_min"]) * (box["box"]["y_max"] - box["box"]["y_min"])
             
             if (box_area / image_area < self.box_size_ratio):
-                self.log(f"Discarding - face too small: {box}", level="DEBUG")
+                self.logger.debug("Discarding - face too small: %s", box)
                 target_subjects.remove(box)
             
         #output a json with the name of all subjects as a json array
@@ -472,19 +401,23 @@ class Doorman(hass.Hass):
             for subject in box["subjects"]:
                 faces.append(subject)
             
-        self.log(f"Faces: {json.dumps(faces)}", level="DEBUG")
+        self.logger.debug("Faces: %s", json.dumps(faces))
         
         return faces
     
     def _unlock_door(self):
         # Implement the logic to unlock the door
-        self._unlock_requested_at = time.time()
-        self.log("Unlocking the door.", level="DEBUG")
+        self.logger.info("Unlocking the door.")
+
+        start_time = time.time()
+        # Unlock the door
         self.call_service("lock/unlock", entity_id=self.lock_entity)
+        elapsed_time = time.time() - start_time
+        self.logger.debug(f"Unlock door command duration: {elapsed_time:.4f} seconds")
         
     async def _wait_for_door_to_relock(self, timeout=5):
         # Wait for the door to be relocked
-        self.log("Waiting for the door to relock.", level="DEBUG")
+        self.log("Waiting for the door to relock.")
         try:
             await asyncio.wait_for(self.electric_strike_event.wait(), timeout)
             return True
@@ -494,14 +427,7 @@ class Doorman(hass.Hass):
     def _door_unlocked_event(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
         # Log the event
         self.log("Front door unlocked.")
-
-        # (c) strike actuation lag: unlock command -> HA reports physically unlocked
-        requested_at = getattr(self, "_unlock_requested_at", None)
-        if requested_at is not None:
-            self.log(f"[timing] strike actuation lag (unlock command -> unlocked): "
-                     f"{time.time() - requested_at:.3f}s", level="DEBUG")
-            self._unlock_requested_at = None
-
+        
         self.electric_strike_event.clear()
                 
     def _door_locked_event(self, entity=None, attribute=None, old=None, new=None, kwargs=None):
@@ -563,7 +489,7 @@ class Doorman(hass.Hass):
         start_time = time.time()
         message = await self.get_chatgpt_response(", ".join(names), "gpt-3.5-turbo")
         duration = time.time() - start_time
-        self.log(f"get_chatgpt_response duration: {duration:.4f} seconds", level="DEBUG")
+        self.logger.debug(f"get_chatgpt_response duration: {duration:.4f} seconds")
 
         self.log(f"Setting Doorbell message to: {message}")
 
@@ -571,7 +497,13 @@ class Doorman(hass.Hass):
         current_lcd_message = await self.get_g4_doorbell_lcdMessage(self.g4_camera_id)
 
         #set message
-        await self.set_g4_doorbell_message(self.g4_camera_id, message)
+
+        # if the message is empty, set message to expire in 10 seconds
+        if not current_lcd_message:
+            await self.set_g4_doorbell_message(self.g4_camera_id, message, expires_in=10)
+            return
+
+        await self.set_g4_doorbell_message(self.g4_camera_id, message)            
 
         await self.sleep(5)
 
@@ -607,7 +539,7 @@ class Doorman(hass.Hass):
             try:
                 async with session.patch(url, headers=headers, json=payload, ssl=False) as response:
                     if response.status == 200:
-                        self.log(f"Successfully set G4 Doorbell message: {message}", level="DEBUG")
+                        self.log(f"Successfully set G4 Doorbell message: {message}")
                     else:
                         self.log(f"Failed to set G4 Doorbell message. Status: {response.status}, Response: {await response.text()}", level="ERROR")
             except Exception as e:
@@ -642,7 +574,7 @@ class Doorman(hass.Hass):
             try:
                 async with session.patch(url, headers=headers, json=payload, ssl=False) as response:
                     if response.status == 200:
-                        self.log(f"Successfully set G4 Doorbell image: {image_guid}", level="DEBUG")
+                        self.log(f"Successfully set G4 Doorbell image: {image_guid}")
                     else:
                         self.log(f"Failed to set G4 Doorbell image. Status: {response.status}, Response: {await response.text()}", level="ERROR")
             except Exception as e:
@@ -655,8 +587,11 @@ class Doorman(hass.Hass):
         Args:
             payload (dict): The payload to send to the G4 Doorbell.
         """
+
         # Wrap the payload under the "lcdMessage" key
         full_payload = {"lcdMessage": payload}
+
+        self.log(f"Setting G4 Doorbell LCD message with payload: {full_payload}")
 
         # Define the API endpoint and headers
         url = f"https://{self.nvr_host}/proxy/protect/integration/v1/cameras/{camera_id}"
@@ -670,7 +605,7 @@ class Doorman(hass.Hass):
             try:
                 async with session.patch(url, headers=headers, json=full_payload, ssl=False) as response:
                     if response.status == 200:
-                        self.log(f"Successfully set G4 Doorbell LCD message with payload: {full_payload}", level="DEBUG")
+                        self.log(f"Successfully set G4 Doorbell LCD message with payload: {full_payload}")
                     else:
                         self.log(f"Failed to set G4 Doorbell LCD message. Status: {response.status}, Response: {await response.text()}", level="ERROR")
             except Exception as e:
@@ -698,7 +633,7 @@ class Doorman(hass.Hass):
                     if response.status == 200:
                         data = await response.json()
                         lcd_message = data.get("lcdMessage", {})
-                        self.log(f"Successfully retrieved G4 Doorbell LCD message: {lcd_message}", level="DEBUG")
+                        self.log(f"Successfully retrieved G4 Doorbell LCD message: {lcd_message}")
                         return lcd_message
                     else:
                         self.log(f"Failed to retrieve G4 Doorbell LCD message. Status: {response.status}, Response: {await response.text()}", level="ERROR")

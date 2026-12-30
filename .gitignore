@@ -27,3 +27,8 @@ accepted_faces/
 *.swo
 .DS_Store
 
+# Box-side leftovers on the AppDaemon host
+*.log.*
+*.old
+secrets.yaml.old
+*.bak*

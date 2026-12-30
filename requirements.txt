@@ -1,3 +1,8 @@
-openai
-Pillow
-aiofiles
+# Pinned 2026-09-27 to the versions that were running under AppDaemon 4.4.2/Python 3.10,
+# so the AppDaemon 4.5.13 + Python 3.12 upgrade changes only one variable at a time.
+# dockerStart.sh runs "pip3 install --upgrade -r" on every container start, so without
+# pins an upstream release can break doorman on an unattended restart.
+# openai 3.x is available and doorman only uses the Responses API, but bump it deliberately.
+openai==2.53.0
+Pillow==12.3.0
+aiofiles==25.1.0
