@@ -29,7 +29,7 @@ class SnapshotTaker:
             return None, str(e)
 
     def capture_snapshot(self):
-        url = f"https://{self.camera_host}/snap.jpeg"
+        url = f"http://{self.camera_host}/snap.jpeg"
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
         try:
             response = requests.get(url, stream=True, verify=False)
